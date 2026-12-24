@@ -1,5 +1,3 @@
-"""Demand forecasting and inventory projection."""
-
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
@@ -9,15 +7,15 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder
 
 
-GROUPS = ["Product_ID", "Warehouse_ID"]
-CATEGORICAL_FEATURES = ["Product_ID", "Warehouse_ID", "Weekday"]
-NUMERIC_FEATURES = ["Promotion_Flag", "Lag_1", "Lag_7", "Lag_14", "Average_7"]
-FEATURES = CATEGORICAL_FEATURES + NUMERIC_FEATURES
+GROUPS=["Product_ID", "Warehouse_ID"]
+CATEGORICAL_FEATURES=["Product_ID", "Warehouse_ID", "Weekday"]
+NUMERIC_FEATURES=["Promotion_Flag", "Lag_1", "Lag_7", "Lag_14", "Average_7"]
+FEATURES=CATEGORICAL_FEATURES + NUMERIC_FEATURES
 
 
 def _prepare_records(records):
-    required = {"Date", "Product_ID", "Warehouse_ID", "Demand"}
-    missing = required - set(records.columns)
+    required={"Date", "Product_ID", "Warehouse_ID", "Demand"}
+    missing=required-set(records.columns)
     if missing:
         raise ValueError(f"Demand data is missing columns: {', '.join(sorted(missing))}")
 
@@ -44,7 +42,7 @@ def _add_features(records):
     for days in (1, 7, 14):
         frame[f"Lag_{days}"] = past_demand.shift(days)
     frame["Average_7"] = past_demand.transform(
-        lambda values: values.shift(1).rolling(7, min_periods=1).mean()
+        lambda values: values.shift().rolling(7, min_periods=1).mean()
     )
     return frame
 
@@ -70,7 +68,6 @@ def _fit_model(records):
 
 
 def evaluate_model(records, holdout_days=14):
-    """Compare rolling one-day predictions with a weighted-average baseline."""
     frame = _prepare_records(records)
     if holdout_days < 1:
         raise ValueError("holdout_days must be at least one.")
@@ -83,63 +80,42 @@ def evaluate_model(records, holdout_days=14):
     test = _add_features(frame)
     test = test[test["Date"] >= cutoff].copy()
     test["Model_Forecast"] = model.predict(test[FEATURES])
-
     baselines = {}
     for key, group in training.groupby(GROUPS):
-        values = group.sort_values("Date")["Demand"].dropna().tail(28).to_numpy()
+        values = group["Demand"].dropna().tail(28).to_numpy()
         if len(values):
-            baselines[key] = float(
-                np.average(values, weights=np.arange(1, len(values) + 1))
-            )
-
+            baselines[key] = np.average(values, weights=np.arange(1, len(values) + 1))
     test["Baseline_Forecast"] = [
-        baselines.get((product, warehouse), np.nan)
-        for product, warehouse in zip(test["Product_ID"], test["Warehouse_ID"])
+        baselines.get(key, np.nan) for key in zip(test["Product_ID"], test["Warehouse_ID"])
     ]
     valid = test["Demand"].notna() & test["Baseline_Forecast"].notna()
     if not valid.any():
         raise ValueError("No known demand values are available for validation.")
 
     return {
-        "model_mae": float(
-            np.abs(test.loc[valid, "Demand"] - test.loc[valid, "Model_Forecast"]).mean()
-        ),
-        "baseline_mae": float(
-            np.abs(test.loc[valid, "Demand"] - test.loc[valid, "Baseline_Forecast"]).mean()
-        ),
+        "model_mae": float(np.abs(test.loc[valid, "Demand"] - test.loc[valid, "Model_Forecast"]).mean()),
+        "baseline_mae": float(np.abs(test.loc[valid, "Demand"] - test.loc[valid, "Baseline_Forecast"]).mean()),
         "tested_rows": int(valid.sum()),
     }
 
 
 def forecast_demand(records, days=7):
-    """Forecast each product/warehouse pair recursively for the requested days."""
     if days < 1:
         raise ValueError("days must be at least one.")
     frame = _prepare_records(records)
     model = _fit_model(frame)
     history = frame[["Date", *GROUPS, "Demand", "Promotion_Flag"]].copy()
-    pairs = frame[GROUPS].drop_duplicates().sort_values(GROUPS)
+    pairs = frame[GROUPS].drop_duplicates().sort_values(GROUPS).reset_index(drop=True)
     latest = frame["Date"].max()
     results = []
 
     for offset in range(1, days + 1):
-        forecast_date = latest + pd.Timedelta(days=offset)
-        future = pairs.copy()
-        future["Date"] = forecast_date
-        future["Demand"] = np.nan
-        future["Promotion_Flag"] = 0
-
-        combined = pd.concat([history, future[history.columns]], ignore_index=True)
-        features = _add_features(combined)
-        features = features[features["Date"] == forecast_date].sort_values(GROUPS)
-        future = future.sort_values(GROUPS).reset_index(drop=True)
-        future["Forecast_Demand"] = np.maximum(
-            model.predict(features[FEATURES]), 0
-        )
+        future = pairs.assign(Date=latest + pd.Timedelta(days=offset), Demand=np.nan, Promotion_Flag=0)
+        features = _add_features(pd.concat([history, future[history.columns]], ignore_index=True))
+        features = features[features["Date"].eq(future["Date"].iloc[0])]
+        future["Forecast_Demand"] = np.maximum(model.predict(features[FEATURES]), 0)
         future["Demand"] = future["Forecast_Demand"]
-        history = pd.concat(
-            [history, future[history.columns]], ignore_index=True
-        )
+        history = pd.concat([history, future[history.columns]], ignore_index=True)
         results.append(future[["Date", *GROUPS, "Forecast_Demand"]])
 
     return pd.concat(results, ignore_index=True)
@@ -150,7 +126,7 @@ def _open_receipts(deliveries, cutoff):
         "Product_ID", "Warehouse_ID", "Promised_Date", "Ordered_Units",
         "Delivered_Units", "Delivery_Status",
     }
-    missing = required - set(deliveries.columns)
+    missing = required - set(deliveries)
     if missing:
         raise ValueError(f"Delivery data is missing columns: {', '.join(sorted(missing))}")
 
@@ -159,14 +135,13 @@ def _open_receipts(deliveries, cutoff):
     frame["Ordered_Units"] = pd.to_numeric(frame["Ordered_Units"], errors="coerce")
     frame["Delivered_Units"] = pd.to_numeric(frame["Delivered_Units"], errors="coerce")
     status = frame["Delivery_Status"].astype("string").str.strip().str.lower()
-    future_open = frame[
+    mask = (
         status.eq("open")
         & frame["Promised_Date"].gt(cutoff)
         & frame["Ordered_Units"].notna()
-    ]
-
+    )
     receipts = {}
-    for row in future_open.itertuples(index=False):
+    for row in frame.loc[mask].itertuples(index=False):
         estimated = pd.isna(row.Delivered_Units)
         quantity = (
             row.Ordered_Units
@@ -174,8 +149,8 @@ def _open_receipts(deliveries, cutoff):
             else max(0, row.Ordered_Units - row.Delivered_Units)
         )
         key = (row.Product_ID, row.Warehouse_ID, row.Promised_Date)
-        previous_quantity, previous_estimated = receipts.get(key, (0, False))
-        receipts[key] = (previous_quantity + quantity, previous_estimated or estimated)
+        old_quantity, old_estimated = receipts.get(key, (0, False))
+        receipts[key] = (old_quantity + quantity, old_estimated or estimated)
     return receipts
 
 
@@ -190,10 +165,9 @@ def project_stock(records, deliveries, forecast):
     receipts = _open_receipts(deliveries, latest)
     starting_rows = frame.sort_values("Date").groupby(GROUPS, as_index=False).tail(1)
     starting_stock = {
-        (row.Product_ID, row.Warehouse_ID): row.Closing_Stock
-        for row in starting_rows.itertuples()
+        (r.Product_ID, r.Warehouse_ID): r.Closing_Stock
+        for r in starting_rows.itertuples()
     }
-
     output = []
     for key, group in forecast.groupby(GROUPS):
         current_stock = starting_stock.get(key, np.nan)
@@ -210,7 +184,6 @@ def project_stock(records, deliveries, forecast):
             else 2 if pd.notna(days_to_cover)
             else pd.NA
         )
-
         daily = []
         for row in group.sort_values("Date").itertuples(index=False):
             quantity, estimated = receipts.get(
@@ -222,46 +195,35 @@ def project_stock(records, deliveries, forecast):
                 else np.nan
             )
             daily.append({
-                "Date": row.Date,
-                "Product_ID": row.Product_ID,
-                "Warehouse_ID": row.Warehouse_ID,
-                "Forecast_Demand": row.Forecast_Demand,
-                "Incoming_Units": quantity,
-                "Receipt_Estimated": estimated,
-                "Projected_Stock": projected,
+                "Date": row.Date, "Product_ID": row.Product_ID, "Warehouse_ID": row.Warehouse_ID,
+                "Forecast_Demand": row.Forecast_Demand, "Incoming_Units": quantity,
+                "Receipt_Estimated": estimated, "Projected_Stock": projected,
             })
             current_stock = projected
 
         known_stock = [
-            row["Projected_Stock"]
-            for row in daily
-            if pd.notna(row["Projected_Stock"])
+            r["Projected_Stock"] for r in daily if pd.notna(r["Projected_Stock"])
         ]
         shortfall = max(0, -min(known_stock)) if known_stock else np.nan
         for row in daily:
-            row["Days_to_Cover"] = days_to_cover
-            row["Risk_Score"] = risk
-            row["Shortfall_Units"] = shortfall
-            output.append(row)
-
+            row.update(Days_to_Cover=days_to_cover, Risk_Score=risk, Shortfall_Units=shortfall)
+        output.extend(daily)
     return pd.DataFrame(output)
 
 
 def suggest_actions(projection, notes):
     """Return possible actions with source references and explicit uncertainty."""
-    current_notes = notes[
-        notes["Status"].astype("string").str.lower().eq("current")
-    ]
+    current_notes = notes[notes["Status"].astype("string").str.lower().eq("current")]
     transfer_note = current_notes[
         current_notes["Title"].astype("string").str.contains(
             "transfer guidance", case=False, na=False
         )
     ]
-    actions = []
     transfer_source = (
         transfer_note.iloc[0]["Document_ID"] if not transfer_note.empty else None
     )
     summaries = list(projection.groupby(GROUPS))
+    actions = []
     for key, target in summaries:
         shortfall = target["Shortfall_Units"].iloc[0]
         if pd.isna(shortfall) or shortfall <= 0 or transfer_source is None:
@@ -278,18 +240,13 @@ def suggest_actions(projection, notes):
                 continue
             arrival = projection["Date"].min() + pd.Timedelta(days=5)
             actions.append({
-                "Product_ID": key[0],
-                "Shortage_Warehouse": key[1],
-                "Action": "Possible inter-warehouse transfer",
-                "Source": donor_key[1],
-                "Quantity": min(shortfall, surplus),
-                "Arrives_By": arrival,
+                "Product_ID": key[0], "Shortage_Warehouse": key[1],
+                "Action": "Possible inter-warehouse transfer", "Source": donor_key[1],
+                "Quantity": min(shortfall, surplus), "Arrives_By": arrival,
                 "Before_Deadline": arrival <= deadline if pd.notna(deadline) else "Unknown",
-                "Approval": "Required if expedited",
-                "Extra_Cost": "Unknown",
+                "Approval": "Required if expedited", "Extra_Cost": "Unknown",
                 "Risks": "Verify origin safety stock and transfer route",
-                "Status": "Candidate; verify origin safety stock and route",
-                "Source_ID": transfer_source,
+                "Status": "Candidate; verify origin safety stock and route", "Source_ID": transfer_source,
             })
 
     for key, target in summaries:
@@ -305,17 +262,12 @@ def suggest_actions(projection, notes):
             if "alternative" not in text and "offer" not in text:
                 continue
             actions.append({
-                "Product_ID": key[0],
-                "Shortage_Warehouse": key[1],
-                "Action": "Check alternative supplier",
-                "Source": ", ".join(suppliers),
-                "Quantity": "Unknown",
-                "Arrives_By": "Unknown",
-                "Before_Deadline": "Unknown",
+                "Product_ID": key[0], "Shortage_Warehouse": key[1],
+                "Action": "Check alternative supplier", "Source": ", ".join(suppliers),
+                "Quantity": "Unknown", "Arrives_By": "Unknown", "Before_Deadline": "Unknown",
                 "Approval": "Human confirmation required",
                 "Extra_Cost": "See source note; verify with procurement",
                 "Risks": "Availability and lead time are unconfirmed",
-                "Status": "Unconfirmed; do not treat as feasible",
-                "Source_ID": note.Document_ID,
+                "Status": "Unconfirmed; do not treat as feasible", "Source_ID": note.Document_ID,
             })
     return actions

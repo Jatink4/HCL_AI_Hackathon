@@ -1,4 +1,5 @@
 from functools import lru_cache
+import re
 
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -15,6 +16,16 @@ def load_embedding_model():
     return SentenceTransformer(MODEL_NAME, device="cpu")
 
 
+@lru_cache(maxsize=32)
+def _encode_notes(texts):
+    return load_embedding_model().encode(
+        list(texts),
+        normalize_embeddings=True,
+        convert_to_numpy=True,
+        show_progress_bar=False,
+    )
+
+
 def find_requested_ids(query, product_id, supplier_id, warehouse_id):
     requested_ids = {
         str(value).strip().upper()
@@ -25,17 +36,17 @@ def find_requested_ids(query, product_id, supplier_id, warehouse_id):
     if requested_ids:
         return requested_ids
 
-    words = str(query).upper().replace("/", " ").split()
-    return {
-        word.strip(".,?!:;()[]{}")
-        for word in words
-        if word.startswith(("P", "S", "WH-"))
-    }
+    pattern = r"\b(?:P\d+|S\d+|WH-[A-Z0-9]+(?:-[A-Z0-9]+)*)\b"
+    return set(re.findall(pattern, str(query).upper()))
 
 
 def note_is_applicable(scope, requested_ids):
     scope_ids = {value.strip().upper() for value in str(scope).split("/")}
-    return "ALL" in scope_ids or bool(scope_ids.intersection(requested_ids))
+    return (
+        not requested_ids
+        or "ALL" in scope_ids
+        or bool(scope_ids.intersection(requested_ids))
+    )
 
 
 def search_notes(
@@ -47,7 +58,6 @@ def search_notes(
     warehouse_id=None,
     limit=3,
 ):
-    
     if not str(query).strip() or limit < 1:
         return []
 
@@ -56,8 +66,8 @@ def search_notes(
         matching_notes["Effective_Date"], errors="coerce"
     )
 
-    status = matching_notes["Status"].astype("string").str.lower()
-    matching_notes = matching_notes[~status.eq("superseded")]
+    status = matching_notes["Status"].astype("string").str.strip().str.lower()
+    matching_notes = matching_notes[status.isin({"current", "provisional"})]
 
     if as_of is not None:
         matching_notes = matching_notes[
@@ -82,7 +92,6 @@ def search_notes(
         + matching_notes["Document_Text"].fillna("").astype(str)
     ).tolist()
 
-    
     tfidf = TfidfVectorizer(stop_words="english")
     note_word_vectors = tfidf.fit_transform(note_texts)
     query_word_vector = tfidf.transform([query])
@@ -90,15 +99,8 @@ def search_notes(
         query_word_vector, note_word_vectors
     ).ravel()
 
-    
-    model = load_embedding_model()
-    note_meaning_vectors = model.encode(
-        note_texts,
-        normalize_embeddings=True,
-        convert_to_numpy=True,
-        show_progress_bar=False,
-    )
-    query_meaning_vector = model.encode(
+    note_meaning_vectors = _encode_notes(tuple(note_texts))
+    query_meaning_vector = load_embedding_model().encode(
         [query],
         normalize_embeddings=True,
         convert_to_numpy=True,
@@ -112,7 +114,7 @@ def search_notes(
         + (1 - KEYWORD_WEIGHT) * meaning_scores
     )
     matching_notes = matching_notes.sort_values(
-        "Score", ascending=False
+        "Score", ascending=False, kind="stable"
     ).head(limit)
 
     return [
