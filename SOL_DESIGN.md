@@ -62,14 +62,11 @@ Architecture:-
         effective date, and status (current, provisional, or superseded)
         Keep certainty separate from similarity (confirmed or unconfirmed)
        )
-       What we can do before the Deadlines(
-        Move stock from another warehouse
-        Buy From the alternative supplier 
-       )
+      
        output 
        Table(Product_id,Risk Score, shortfall, projected_stock)
       
-       what we can do(
+       what we can do before the deadlines(
         Option,Quantity	,Arrives by	,Before deadline?,	Extra cost,	Sure or unsure,	Needs approval,	Risks
         two options
         1.Move Stock from another warehouse
