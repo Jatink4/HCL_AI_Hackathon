@@ -16,13 +16,16 @@ Forcast:- Next 7 days Demand every product x warehouse pair
 shortage risk
 
 Assumptions:-
-Date:-Today
-Demand=Customer_orders
-If Customer_Orders is blank and there was no stockout, demand = Units_Sold
-If Customer_Orders is blank and there was a stockout, demand is unknown 
-Balance
-Closing=Opening+Recievd-Sold
-for next day opening=closing of last day 
+Forecast cutoff = latest valid date in the input data; forecast starts the next day.
+Demand = Customer_Orders
+If Customer_Orders is blank and stockout is confirmed false, demand = Units_Sold.
+If Customer_Orders is blank and stockout is true or unknown, demand is unknown.
+The current workbook has no Stockout column, so blank Customer_Orders values stay unknown.
+Balance:
+Closing = Opening + Received - Sold
+For the next day, opening stock = previous day's closing stock.
+
+
 
 Architecture:-
 
@@ -32,12 +35,16 @@ Architecture:-
 
        Analysis
        (
-        Weightated Average Daily Demand
-        Days to cover=Stock_today/Forcast_demand
-        Projected_Stock=today+incoming-forcast_dailydemand*days
+        ML demand forecast for each product-warehouse pair
+        One-hot encode product and warehouse; also use weekday, promotion flag,
+        demand lags (1, 7, 14 days), and previous 7-day average
+        Days_to_cover = Current_Stock / Average_Daily_ML_Forecast
+        Project stock one day at a time:
+        Projected_Stock_d = Previous_Projected_Stock
+                            + Receipts_Due_d - ML_Forecast_Demand_d
         Shortfall=max(0,-min(projected_stock))
        )
-       For 7 days demand we use Earliest Due date first algo 
+       Apply incoming receipts in promised-date order (earliest due date first).
 
        Risk Score(
         0 projected_stock_day>=10
@@ -54,13 +61,16 @@ Architecture:-
         document_frequency(t)=number of notes containing t
         IDF(t)=ln((N+1)/(document_frequency(t)+1))+1
         weight(t,d)=TF(t,d)*IDF(t)
-        Calculate cosine similarity between the query vector and each note vector:
-        similarity(q,d)=dot(q,d)/(||q||*||d||)
+         Calculate keyword cosine similarity between query and note vectors.
+         Also encode the query and notes locally with
+         sentence-transformers/all-MiniLM-L6-v2 and calculate semantic cosine similarity.
+         Combined score = 0.4 * keyword score + 0.6 * semantic score.
 
-        Rank notes by similarity from highest to lowest
+         Rank notes by combined score from highest to lowest.
         Check the ranked notes for product/supplier/warehouse applicability,
         effective date, and status (current, provisional, or superseded)
-        Keep certainty separate from similarity (confirmed or unconfirmed)
+         Keep relevance separate from certainty (confirmed or unconfirmed).
+         Queries and notes stay local; no external AI service is used.
        )
       
        output 
@@ -97,16 +107,30 @@ Note = id, title, text, status, effective_date, product_id, supplier_id, warehou
    If stockout is true and orders is blank, keep demand unknown.
 
 2. forecast_stock(records)
-   Use the latest input date as the forecast start date, not the computer's date.
-   For each product and warehouse, calculate the existing weighted-average demand.
-   Project stock for 7 days using opening stock + due receipts - forecast demand.
-   Return projected stock, shortfall, and risk for each day.
+   Use the latest input date as the cutoff; forecast the following 7 days.
+   Train one Random Forest regression model across product-warehouse pairs.
+   One-hot encode product and warehouse IDs. Also use weekday, promotion flag,
+   demand lags (1, 7, 14), and the previous 7-day demand average as features.
+   Train only on rows with known demand; do not treat unknown demand as zero.
+   Impute missing numeric lag features with the training-data median.
+   Predict each day recursively, using earlier predictions as later-day lags.
+   Assume no future promotion unless a promotion schedule is provided.
+   For future receipts, use open purchase orders due after the cutoff.
+   If delivered quantity is blank on an open order, count the full ordered
+   quantity as an estimate and mark the receipt as estimated.
+   Test chronologically on the final 14 days using rolling one-day-ahead
+   predictions. Compare MAE with a weighted-average baseline; keep the
+   weighted average as a comparison only, not the production forecast.
+   Project stock using the latest closing stock and receipts due on each day.
+   Return forecast demand, projected stock, shortfall, and risk for each day.
 
 3. search_notes(query, notes)
-   Tokenize query and note text using the same lowercase/stop-word rules.
-   Calculate TF-IDF vectors and cosine similarity; sort notes by score.
-   Return the top 3 applicable notes with ID, title, score, status, date, and excerpt.
-   Treat score as relevance only; do not treat it as certainty.
+   Combine TF-IDF keyword similarity with local sentence-embedding meaning similarity.
+   Weight meaning similarity at 0.6 and keyword similarity at 0.4; sort by the
+   combined score.
+   Filter by product/supplier/warehouse applicability, effective date, and status.
+   Return the top 3 applicable notes with one combined score, status, date,
+   and excerpt. Treat relevance as separate from certainty.
 
 4. suggest_actions(shortage, stock, suppliers, notes)
    Add a transfer only if the source warehouse has surplus after its own needs.
@@ -117,5 +141,10 @@ Note = id, title, text, status, effective_date, product_id, supplier_id, warehou
 5. display_result(forecast, notes, actions)
    Show the risk/shortfall table, then relevant note excerpts and possible actions.
    If no applicable note or supported action exists, say so; do not guess.
+   Use a Streamlit web interface for the demo.
 
-The functions above use ordinary code and fixed rules; no LLM or AI service is used.
+The demand forecaster is a locally trained ML model. Inventory projections,
+risk scoring, note search, and action suggestions use code and fixed rules.
+Demand forecasting and note search run locally; no LLM or external AI service
+is used. The project requires scikit-learn, sentence-transformers, and Streamlit.
+The sentence embedding model is downloaded when semantic search is first used.
